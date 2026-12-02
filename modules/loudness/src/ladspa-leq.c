@@ -10,6 +10,10 @@
  *   N .. 2N-1    "Out 1" .. "Out N"   audio output
  *   2N           "Release"            control input, 0..8, default 4 (Windows default)
  *   2N+1         "latency"            control output, samples (PipeWire reads this name)
+ *   2N+2         "Start gain"         control input, dB, 0..20, default 20 (as the DLL)
+ *   2N+3         "Gate"               control input, dBFS, -100..-20, default -100 = off
+ * Start gain and gate deviate from the DLL when changed, see leq.h. The
+ * start gain takes effect on activate.
  */
 #include "ladspa-abi.h"
 #include "leq.h"
@@ -33,16 +37,18 @@ typedef struct {
 	unsigned long rate;
 	int nch;
 	LADSPA_Data *in[MAX_CH], *out[MAX_CH];
-	LADSPA_Data *release, *latency;
+	LADSPA_Data *release, *latency, *start_gain, *gate;
 	unsigned cur_release;
+	float cur_gate;
 	float ibuf[CHUNK * MAX_CH];
 	float obuf[CHUNK * MAX_CH];
 } inst_t;
 
 static LADSPA_Descriptor descs[MAX_CH];
-static LADSPA_PortDescriptor port_desc[MAX_CH][2 * MAX_CH + 2];
-static const char *port_names[MAX_CH][2 * MAX_CH + 2];
-static LADSPA_PortRangeHint port_hints[MAX_CH][2 * MAX_CH + 2];
+#define NPORTS (2 * MAX_CH + 4)
+static LADSPA_PortDescriptor port_desc[MAX_CH][NPORTS];
+static const char *port_names[MAX_CH][NPORTS];
+static LADSPA_PortRangeHint port_hints[MAX_CH][NPORTS];
 static char labels[MAX_CH][32], names[MAX_CH][64];
 static char in_names[MAX_CH][16], out_names[MAX_CH][16];
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -55,6 +61,22 @@ static unsigned release_from(const LADSPA_Data *p)
 	return v < 0 ? 0 : v > 7 ? 7 : (unsigned)v;
 }
 
+static float control(const LADSPA_Data *p, float def)
+{
+	return p != NULL && isfinite(*p) ? *p : def;
+}
+
+/* Fresh DSP state with the current controls. */
+static void setup(inst_t *s)
+{
+	s->ok = leq_init(&s->leq, (unsigned)s->rate, s->nch, s->cur_release) == 0;
+	if (!s->ok)
+		return;
+	leq_set_start_gain(&s->leq, control(s->start_gain, LEQ_START_GAIN_DEFAULT));
+	s->cur_gate = control(s->gate, LEQ_GATE_OFF);
+	leq_set_gate(&s->leq, s->cur_gate);
+}
+
 static LADSPA_Handle instantiate(const LADSPA_Descriptor *d, unsigned long rate)
 {
 	inst_t *s = calloc(1, sizeof(*s));
@@ -63,7 +85,7 @@ static LADSPA_Handle instantiate(const LADSPA_Descriptor *d, unsigned long rate)
 	s->rate = rate;
 	s->nch = (int)(intptr_t)d->ImplementationData;
 	s->cur_release = LEQ_RELEASE_DEFAULT;
-	s->ok = leq_init(&s->leq, (unsigned)rate, s->nch, s->cur_release) == 0;
+	setup(s);
 	if (!s->ok) {
 		free(s);
 		return NULL;
@@ -83,15 +105,19 @@ static void connect_port(LADSPA_Handle h, unsigned long port, LADSPA_Data *data)
 		s->release = data;
 	else if (port == 2 * n + 1)
 		s->latency = data;
+	else if (port == 2 * n + 2)
+		s->start_gain = data;
+	else if (port == 2 * n + 3)
+		s->gate = data;
 }
 
 static void activate(LADSPA_Handle h)
 {
-	/* reset to the freshly-initialised state (gain 10, empty buffers) */
+	/* reset to the freshly-initialised state (start gain, empty buffers) */
 	inst_t *s = h;
 	leq_free(&s->leq);
 	s->cur_release = release_from(s->release);
-	s->ok = leq_init(&s->leq, (unsigned)s->rate, s->nch, s->cur_release) == 0;
+	setup(s);
 	if (s->latency)
 		*s->latency = (LADSPA_Data)(s->ok ? leq_latency(&s->leq) : 0);
 }
@@ -115,6 +141,11 @@ static void run(LADSPA_Handle h, unsigned long n_samples)
 	if (r != s->cur_release) {
 		s->cur_release = r;
 		leq_set_release(&s->leq, r);
+	}
+	const float g = control(s->gate, LEQ_GATE_OFF);
+	if (g != s->cur_gate) {
+		s->cur_gate = g;
+		leq_set_gate(&s->leq, g);
 	}
 
 	for (unsigned long off = 0; off < n_samples; off += CHUNK) {
@@ -169,6 +200,18 @@ static void init_descriptors(void)
 		p++;
 		port_desc[k][p] = LADSPA_PORT_OUTPUT | LADSPA_PORT_CONTROL;
 		port_names[k][p] = "latency";
+		p++;
+		port_desc[k][p] = LADSPA_PORT_INPUT | LADSPA_PORT_CONTROL;
+		port_names[k][p] = "Start gain";
+		port_hints[k][p] = (LADSPA_PortRangeHint){
+			LADSPA_HINT_BOUNDED_BELOW | LADSPA_HINT_BOUNDED_ABOVE |
+			LADSPA_HINT_DEFAULT_MAXIMUM, 0.0f, LEQ_START_GAIN_DEFAULT };
+		p++;
+		port_desc[k][p] = LADSPA_PORT_INPUT | LADSPA_PORT_CONTROL;
+		port_names[k][p] = "Gate";
+		port_hints[k][p] = (LADSPA_PortRangeHint){
+			LADSPA_HINT_BOUNDED_BELOW | LADSPA_HINT_BOUNDED_ABOVE |
+			LADSPA_HINT_DEFAULT_MINIMUM, LEQ_GATE_OFF, -20.0f };
 		p++;
 
 		snprintf(labels[k], sizeof(labels[k]), "loudness_eq_%dch", n);

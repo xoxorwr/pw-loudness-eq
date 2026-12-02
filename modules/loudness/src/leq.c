@@ -152,12 +152,24 @@ static void leq_block(leq_t *s, const float *prev, const float *cur,
 	const unsigned N = s->N, H = N >> 1, nbins = H + 1;
 	float E[LEQ_NBANDS] = { 0 };
 	float *w = s->work;
+	int loud = 0, full = 0;   /* gate: some channel above it / in both halves */
 
 	for (int ch = 0; ch < nch; ch++) {
 		for (unsigned n = 0; n < H; n++)
 			w[n] = prev[n * nch + ch];
 		for (unsigned n = 0; n < H; n++)
 			w[H + n] = cur[n * nch + ch];
+		if (s->gate > 0.0f) {
+			double sq0 = 0.0, sq1 = 0.0;
+			for (unsigned n = 0; n < H; n++)
+				sq0 += (double)w[n] * w[n];
+			for (unsigned n = H; n < N; n++)
+				sq1 += (double)w[n] * w[n];
+			if ((sq0 + sq1) / N >= (double)s->gate)
+				loud = 1;
+			if (sq0 / H >= (double)s->gate && sq1 / H >= (double)s->gate)
+				full = 1;
+		}
 		for (unsigned n = 0; n < N; n++)
 			w[n] *= s->window[n];
 
@@ -176,10 +188,26 @@ static void leq_block(leq_t *s, const float *prev, const float *cur,
 	target = target < K_MAX_GAIN ? target : K_MAX_GAIN;   /* minss */
 
 	const float g0 = s->gain;
-	if (g0 > target)
+	const int gated = s->gate > 0.0f;
+	if (gated && !loud)
+		s->over = 0;                                      /* hold (gate)    */
+	else if (g0 > target)
 		s->gain = target;                                 /* instant attack */
-	else
+	else if (!gated || s->primed)
 		s->gain = (target - g0) * s->weight + g0;         /* slow release   */
+	if (gated && loud && !s->primed) {
+		/* Before the first content the gain only goes down. Content is
+		 * LEQ_PRIME_BLOCKS full blocks in a row; then take the smallest
+		 * target among them, so the step lands inside the sound. */
+		if (!full)
+			s->over = 0;
+		else if (s->over++ == 0 || target < s->tmin)
+			s->tmin = target;
+		if (s->over >= LEQ_PRIME_BLOCKS) {
+			s->gain = s->tmin;
+			s->primed = 1;
+		}
+	}
 
 	const float g = s->gain, fH = (float)H;
 	for (unsigned n = 0; n < H; n++) {
@@ -197,6 +225,22 @@ static void leq_block(leq_t *s, const float *prev, const float *cur,
 /* ------------------------------------------------------------------------ */
 /* Setup                                                                     */
 /* ------------------------------------------------------------------------ */
+
+void leq_set_start_gain(leq_t *s, float db)
+{
+	if (!(db >= 0.0f))
+		db = 0.0f;                                        /* also NaN */
+	s->gain = powf(10.0f, db / 20.0f);
+	if (s->gain > K_MAX_GAIN)
+		s->gain = K_MAX_GAIN;
+	s->primed = 0;
+	s->over = 0;
+}
+
+void leq_set_gate(leq_t *s, float dbfs)
+{
+	s->gate = dbfs > LEQ_GATE_OFF ? powf(10.0f, dbfs / 10.0f) : 0.0f;  /* also NaN: off */
+}
 
 void leq_set_release(leq_t *s, unsigned release)
 {

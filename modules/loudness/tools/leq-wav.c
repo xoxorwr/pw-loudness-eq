@@ -1,6 +1,6 @@
 /* leq-wav.c - run the Loudness Equalization DSP over a WAV file.
  *
- *   leq-wav [-r release] [-c] in.wav out.wav
+ *   leq-wav [-r release] [-s start-gain-dB] [-g gate-dBFS] [-c] in.wav out.wav
  *
  * Input: PCM 16/24/32-bit or IEEE float 32-bit, any channel count / rate.
  * Output: IEEE float 32-bit WAV, same rate/channels. Output is shifted back by
@@ -40,15 +40,18 @@ static void wr_hdr(FILE *f, unsigned rate, unsigned nch, uint32_t frames)
 int main(int argc, char **argv)
 {
 	unsigned release = LEQ_RELEASE_DEFAULT;
+	float start = LEQ_START_GAIN_DEFAULT, gate = LEQ_GATE_OFF;
 	int raw = 0, opt;
-	while ((opt = getopt(argc, argv, "r:c")) != -1) {
+	while ((opt = getopt(argc, argv, "r:s:g:c")) != -1) {
 		if (opt == 'r') release = (unsigned)atoi(optarg);
+		else if (opt == 's') start = strtof(optarg, NULL);
+		else if (opt == 'g') gate = strtof(optarg, NULL);
 		else if (opt == 'c') raw = 1;
 		else goto usage;
 	}
 	if (argc - optind != 2) {
 usage:
-		fprintf(stderr, "usage: %s [-r release 0..7] [-c] in.wav out.wav\n", argv[0]);
+		fprintf(stderr, "usage: %s [-r release 0..7] [-s start-gain 0..20 dB] [-g gate dBFS] [-c] in.wav out.wav\n", argv[0]);
 		return 2;
 	}
 
@@ -96,6 +99,8 @@ usage:
 
 	leq_t s;
 	if (leq_init(&s, rate, (int)nch, release) < 0) { fprintf(stderr, "leq_init failed\n"); return 1; }
+	leq_set_start_gain(&s, start);
+	leq_set_gate(&s, gate);
 	const uint32_t lat = raw ? 0 : leq_latency(&s);
 	const uint32_t total = frames + lat;
 	float *pad = calloc((size_t)total * nch, sizeof(float));

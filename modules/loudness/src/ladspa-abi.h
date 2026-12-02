@@ -21,7 +21,9 @@ typedef int LADSPA_PortRangeHintDescriptor;
 #define LADSPA_HINT_BOUNDED_BELOW   0x1
 #define LADSPA_HINT_BOUNDED_ABOVE   0x2
 #define LADSPA_HINT_INTEGER         0x20
+#define LADSPA_HINT_DEFAULT_MINIMUM 0x40
 #define LADSPA_HINT_DEFAULT_MIDDLE  0xC0
+#define LADSPA_HINT_DEFAULT_MAXIMUM 0x100
 
 typedef struct _LADSPA_PortRangeHint {
 	LADSPA_PortRangeHintDescriptor HintDescriptor;

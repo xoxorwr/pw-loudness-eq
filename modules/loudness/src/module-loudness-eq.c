@@ -34,6 +34,12 @@
  * Arguments (all optional):
  *   enabled = true           start enabled (overridden by the state file)
  *   release = 4              Windows "Release Time" (2..7, default 4)
+ *   start-gain = 20          gain in dB a new stream starts with (0..20); 20 as
+ *                            in the DLL, lower keeps noise before short clips
+ *                            from being boosted
+ *   gate = -100              dBFS; blocks below it hold the gain, and before
+ *                            the first content it only goes down. -100 = off
+ *                            (as in the DLL); -50 suits most sources
  *   graph.order = 90         audioconvert.filter-graph.<order> slot to use
  *   plugin = pw_loudness_eq  LADSPA library name (searched in LADSPA_PATH or
  *                            /usr/lib/ladspa; PipeWire refuses absolute paths
@@ -67,12 +73,15 @@ PW_LOG_TOPIC_STATIC(mod_topic, "mod." NAME);
 #define MAX_CHANNELS    8
 #define DEFAULT_RELEASE 4   /* Windows default */
 #define DEFAULT_ORDER   90
+#define DEFAULT_START_GAIN 20.0f  /* dB, as in the DLL */
+#define GATE_OFF        -100.0f   /* dBFS, as in the DLL */
 
 static const struct spa_dict_item module_props[] = {
 	{ PW_KEY_MODULE_AUTHOR, "pw-loudness-eq contributors" },
 	{ PW_KEY_MODULE_DESCRIPTION, "Per-application Loudness Equalization (Windows algorithm)" },
 	{ PW_KEY_MODULE_USAGE, "( enabled=<bool, default true> ) "
-			       "( release=<2..7, default 4> ) ( graph.order=<int, default 90> ) "
+			       "( release=<2..7, default 4> ) ( start-gain=<0..20 dB, default 20> ) "
+			       "( gate=<-100..-20 dBFS, default -100 = off> ) ( graph.order=<int, default 90> ) "
 			       "( plugin=<ladspa name, default pw_loudness_eq> ) "
 			       "( stream.rules=[ { matches=[ ... ] actions={ loudness-eq=false } } ] )" },
 	{ PW_KEY_MODULE_VERSION, "2.1.0" },
@@ -116,6 +125,7 @@ struct impl {
 	/* settings: current, and the config defaults a deleted key falls back to */
 	bool enabled, conf_enabled;
 	unsigned release, conf_release;
+	float start_gain, gate;          /* config only, see the header */
 	char *disabled_apps;             /* JSON array of strings, never NULL */
 
 	char state_path[4096];           /* "" = don't persist */
@@ -134,7 +144,7 @@ struct impl {
 static int set_graph(struct stream *s, uint32_t channels)
 {
 	struct impl *impl = s->impl;
-	char graph[512] = "";
+	char graph[640] = "";
 	uint8_t buffer[1024];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
 	struct spa_pod_frame f[2];
@@ -143,8 +153,9 @@ static int set_graph(struct stream *s, uint32_t channels)
 	if (channels > 0)
 		snprintf(graph, sizeof(graph),
 			 "{ nodes = [ { type = ladspa name = loudness_eq plugin = \"%s\" "
-			 "label = loudness_eq_%uch control = { \"Release\" = %u } } ] }",
-			 impl->plugin, channels, impl->release);
+			 "label = loudness_eq_%uch control = { \"Release\" = %u "
+			 "\"Start gain\" = %g \"Gate\" = %g } } ] }",
+			 impl->plugin, channels, impl->release, impl->start_gain, impl->gate);
 
 	spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
 	spa_pod_builder_prop(&b, SPA_PROP_params, 0);
@@ -640,6 +651,8 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	impl->module = module;
 	impl->context = context;
 	impl->release = DEFAULT_RELEASE;
+	impl->start_gain = DEFAULT_START_GAIN;
+	impl->gate = GATE_OFF;
 	impl->enabled = true;
 	impl->disabled_apps = strdup("[ ]");
 	spa_list_init(&impl->streams);
@@ -660,6 +673,10 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 		int r = atoi(str);
 		impl->release = (unsigned)SPA_CLAMP(r, 0, 7);
 	}
+	if ((str = pw_properties_get(props, "start-gain")) != NULL)
+		impl->start_gain = SPA_CLAMP(strtof(str, NULL), 0.0f, DEFAULT_START_GAIN);
+	if ((str = pw_properties_get(props, "gate")) != NULL)
+		impl->gate = SPA_CLAMP(strtof(str, NULL), GATE_OFF, -20.0f);
 	if ((str = pw_properties_get(props, "graph.order")) != NULL)
 		order = atoi(str);
 	snprintf(impl->key, sizeof(impl->key), "audioconvert.filter-graph.%d", order);
@@ -705,8 +722,9 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	pw_registry_add_listener(impl->registry, &impl->registry_listener,
 				 &registry_events, impl);
 
-	pw_log_info("loaded: enabled=%d release=%u key=%s plugin=%s",
-		    impl->enabled, impl->release, impl->key, impl->plugin);
+	pw_log_info("loaded: enabled=%d release=%u start-gain=%g gate=%g key=%s plugin=%s",
+		    impl->enabled, impl->release, impl->start_gain, impl->gate, impl->key,
+		    impl->plugin);
 
 	pw_properties_free(props);
 	pw_impl_module_add_listener(module, &impl->module_listener, &module_events, impl);

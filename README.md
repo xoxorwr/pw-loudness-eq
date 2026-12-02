@@ -47,6 +47,8 @@ Defaults are in `/usr/share/pipewire/pipewire.conf.d/60-loudness-eq.conf`. To ov
 |---|---|---|
 | `enabled` | `true` | Start enabled |
 | `release` | `4` | Windows "Release Time", 2 (fast) to 7 (slow). 4 is the Windows default |
+| `start-gain` | `20` | Gain in dB a new stream starts with, 0 to 20. Not in Windows, see below |
+| `gate` | `-100` (off) | dBFS. Blocks where no channel is louder hold the gain. Not in Windows, see below |
 | `stream.rules` | | Never process some apps: `[ { matches = [ { application.name = "Discord" } ] actions = { loudness-eq = false } } ]` |
 
 Settings changed at runtime are saved in `~/.local/state/pw-loudness-eq/state.conf` and take precedence over this file.
@@ -73,6 +75,16 @@ A broadband automatic gain control. Despite the name, it doesn't equalize the sp
 
 The boost can push pure tones such as a whistle well above full scale; the limiter catches that.
 
+#### Start gain and gate (optional, not in Windows)
+
+The DLL starts at the maximum gain, +20 dB, and silence always asks for it. On Windows that hardly matters, since the effect keeps running. Here every new stream gets a fresh instance, so the noise, breathing or clicks before the first sound of a short clip come out 20 dB louder. `start-gain = 0` and `gate = -50` avoid that:
+
+- A new stream starts at the start gain.
+- Blocks in which no channel exceeds the gate (RMS) hold the gain, also in pauses mid-stream.
+- Until the first content the gain may only go down. Content is 4 blocks in a row with both half-frames above the gate (about 21 ms at 48 kHz); then the gain is set to the smallest target of those blocks. Clicks up to about 15 ms boost nothing.
+
+The price: the first ~15 ms of content are not boosted yet, quieter material after a pause rises with the release time instead of jumping to its target, and very quiet material hovering around the gate is never boosted.
+
 ### The limiter
 
 Ported from `CAudioLimiter` in `AudioEng.dll`. `audiodg.exe` puts it on every render device, after its effects, before the device.
@@ -87,5 +99,5 @@ On Windows the device's software volume comes before the limiter; in PipeWire it
 
 ```sh
 make check                                              # DSP and plugin tests, both modules
-modules/loudness/build/leq-wav [-r release] in.wav out.wav       # process a file offline
+modules/loudness/build/leq-wav [-r release] [-s start-gain] [-g gate] in.wav out.wav   # process a file offline
 ```
