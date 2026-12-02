@@ -469,6 +469,25 @@ static int rule_action(void *data, const char *location, const char *action,
 	return 0;
 }
 
+/* The registry's props of a node don't include node.link-group or
+ * node.virtual, so wants_stream() can't tell internal streams apart with
+ * them. The module runs inside the daemon, which has the node's full
+ * properties. Use those, but only if object.serial matches: ids are reused
+ * immediately and registry events arrive later. */
+static const struct spa_dict *node_props(struct impl *impl, uint32_t id,
+					 const struct spa_dict *reg)
+{
+	struct pw_global *g = pw_context_find_global(impl->context, id);
+	const char *serial = spa_dict_lookup(reg, PW_KEY_OBJECT_SERIAL);
+	const struct pw_properties *p;
+
+	if (g == NULL || !pw_global_is_type(g, PW_TYPE_INTERFACE_Node) || serial == NULL ||
+	    strtoull(serial, NULL, 10) != pw_global_get_serial(g))
+		return reg;
+	p = pw_impl_node_get_properties(pw_global_get_object(g));
+	return p != NULL ? &p->dict : reg;
+}
+
 static bool wants_stream(struct impl *impl, const struct spa_dict *props)
 {
 	const char *str;
@@ -498,7 +517,10 @@ static void registry_global(void *data, uint32_t id, uint32_t permissions,
 	struct stream *s;
 	const char *str;
 
-	if (!spa_streq(type, PW_TYPE_INTERFACE_Node) || !wants_stream(impl, props))
+	if (!spa_streq(type, PW_TYPE_INTERFACE_Node))
+		return;
+	props = node_props(impl, id, props);
+	if (!wants_stream(impl, props))
 		return;
 
 	s = calloc(1, sizeof(*s));
